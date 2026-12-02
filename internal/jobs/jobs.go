@@ -83,7 +83,7 @@ type Deps struct {
 	OutDir   func() string
 	TmpDir   string
 	OnChange func([]Job)
-	OnDone   func(Job)
+	OnDone   func(Job) error
 }
 
 type Manager struct {
@@ -94,10 +94,23 @@ type Manager struct {
 	last  time.Time
 }
 
+var errNothingLeft = errors.New("nothing left to export after the cuts")
+
 func New(d Deps) *Manager {
 	m := &Manager{d: d, queue: make(chan *Job, 256)}
 	go m.worker()
 	return m
+}
+
+// shortcut: assumes one active preview at a time; key by job id if multiple previews can stay open
+func (m *Manager) CleanPreviews() {
+	if m.d.TmpDir == "" {
+		return
+	}
+	matches, _ := filepath.Glob(filepath.Join(m.d.TmpDir, "preview-*"))
+	for _, p := range matches {
+		os.Remove(p)
+	}
 }
 
 func newID() string {
@@ -133,6 +146,10 @@ func (m *Manager) emit(force bool) {
 func (m *Manager) Submit(src Source, o ExportOptions) (Job, error) {
 	if o.End <= o.Start {
 		o.Start, o.End = 0, src.Duration
+	}
+	o, err := trimCuts(o)
+	if err != nil {
+		return Job{}, err
 	}
 	if o.Speed <= 0 {
 		o.Speed = 1
@@ -267,7 +284,22 @@ func (m *Manager) worker() {
 		m.emit(true)
 
 		out, err := m.run(ctx, j)
+		if err == nil && ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		cancel()
+
+		var onDoneErr error
+		if err == nil && m.d.OnDone != nil {
+			m.mu.Lock()
+			j.Output = out
+			if st, statErr := os.Stat(out); statErr == nil {
+				j.Size = st.Size()
+			}
+			done := *j
+			m.mu.Unlock()
+			onDoneErr = m.d.OnDone(done)
+		}
 
 		m.mu.Lock()
 		j.cancel = nil
@@ -278,18 +310,18 @@ func (m *Manager) worker() {
 		case err != nil:
 			j.Status, j.Error = "failed", err.Error()
 			os.Remove(out)
+		case onDoneErr != nil:
+			j.Status, j.Error = "failed", onDoneErr.Error()
 		default:
 			j.Status, j.Progress, j.Output = "done", 1, out
-			if st, err := os.Stat(out); err == nil {
-				j.Size = st.Size()
+			if j.Size == 0 {
+				if st, statErr := os.Stat(out); statErr == nil {
+					j.Size = st.Size()
+				}
 			}
 		}
-		done := *j
 		m.mu.Unlock()
 		m.emit(true)
-		if done.Status == "done" && m.d.OnDone != nil {
-			m.d.OnDone(done)
-		}
 	}
 }
 
@@ -384,16 +416,16 @@ func (m *Manager) run(ctx context.Context, j *Job) (string, error) {
 	case "merge":
 		return m.runMerge(ctx, j)
 	}
-	out := m.outputPath(j)
 	o := j.opts
 	if o.Preview {
-		mid := o.Start
-		if o.End-o.Start > 3 {
-			mid = o.Start + (o.End-o.Start)/2 - 1.5
+		m.CleanPreviews()
+		var err error
+		o, err = previewOptions(o)
+		if err != nil {
+			return "", err
 		}
-		o.Start, o.End = mid, math.Min(o.End, mid+3)
-		o.TargetMB = 0
 	}
+	out := m.outputPath(j)
 	outDur := keptLength(o) / o.Speed
 
 	if o.Fast && canCopy(o) {
@@ -507,6 +539,45 @@ func blurFrames(level string, srcFPS, outFPS float64) int {
 	return n
 }
 
+// a single kept segment is a plain trim, which can stream-copy
+func trimCuts(o ExportOptions) (ExportOptions, error) {
+	if len(o.Cuts) == 0 {
+		return o, nil
+	}
+	segs := keepSegments(o)
+	if len(segs) == 0 {
+		return o, errNothingLeft
+	}
+	if len(segs) == 1 {
+		o.Start, o.End = o.Start+segs[0][0], o.Start+segs[0][1]
+		o.Cuts = nil
+	}
+	return o, nil
+}
+
+// pick a 3s preview window inside the longest kept segment so cuts never empty the preview
+func previewOptions(o ExportOptions) (ExportOptions, error) {
+	segs := keepSegments(o)
+	if len(segs) == 0 {
+		return o, errNothingLeft
+	}
+	best := segs[0]
+	for _, s := range segs[1:] {
+		if s[1]-s[0] > best[1]-best[0] {
+			best = s
+		}
+	}
+	segStart, segEnd := o.Start+best[0], o.Start+best[1]
+	mid := segStart
+	if segEnd-segStart > 3 {
+		mid = segStart + (segEnd-segStart)/2 - 1.5
+	}
+	o.Start, o.End = mid, math.Min(segEnd, mid+3)
+	o.Cuts = nil
+	o.TargetMB = 0
+	return o, nil
+}
+
 // cuts are absolute, output is relative to o.Start
 func keepSegments(o ExportOptions) [][2]float64 {
 	dur := o.End - o.Start
@@ -516,6 +587,12 @@ func keepSegments(o ExportOptions) [][2]float64 {
 		if b-a > 0.05 {
 			cuts = append(cuts, [2]float64{a, b})
 		}
+	}
+	if len(cuts) == 0 {
+		if dur > 0 {
+			return [][2]float64{{0, dur}}
+		}
+		return nil
 	}
 	sort.Slice(cuts, func(i, j int) bool { return cuts[i][0] < cuts[j][0] })
 	var keep [][2]float64
@@ -528,9 +605,6 @@ func keepSegments(o ExportOptions) [][2]float64 {
 	}
 	if dur > pos+0.05 {
 		keep = append(keep, [2]float64{pos, dur})
-	}
-	if len(keep) == 0 {
-		keep = [][2]float64{{0, dur}}
 	}
 	return keep
 }

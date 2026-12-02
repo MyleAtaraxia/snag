@@ -105,7 +105,7 @@ export function Timeline({
     return () => {
       alive = false;
     };
-  }, [clip.id, tracks.length]);
+  }, [clip.id, clip.size, tracks.length]);
 
   const px = (t: number) => (duration > 0 ? (t / duration) * w : 0);
   const at = (clientX: number) => {

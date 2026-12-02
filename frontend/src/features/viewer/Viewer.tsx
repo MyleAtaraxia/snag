@@ -16,6 +16,7 @@ import { copyClip } from "@/components/ClipCard";
 import { folderMenu } from "@/features/library/Folders";
 import { ExportPanel, defaultDraft, needsEncode, type Draft } from "./ExportPanel";
 import { Timeline } from "./Timeline";
+import { keepSegments, mergeCuts } from "./cuts";
 
 function CropOverlay({ video, cropX, onChange }: { video: HTMLVideoElement | null; cropX: number; onChange: (v: number) => void }) {
   const [box, setBox] = useState({ x: 0, y: 0, w: 0, h: 0 });
@@ -96,14 +97,49 @@ export function Viewer({ id }: { id: string }) {
 
   const fps = clip?.fps || 60;
   const lastJob = lastExport ? jobs.find((j) => j.id === lastExport) : undefined;
+  const [settledReplace, setSettledReplace] = useState<string | null>(null);
+  const replacePending = !!lastJob?.replace && lastJob.status === "done" && settledReplace !== lastJob.id;
   // release the file so the backend can replace it
-  const detached = !!lastJob?.replace && (lastJob.status === "running" || lastJob.status === "queued");
+  const detached = (!!lastJob?.replace && (lastJob.status === "running" || lastJob.status === "queued")) || replacePending;
   const [repairing, setRepairing] = useState(false);
   const [reloads, setReloads] = useState(0);
   const repairTried = useRef(false);
   const resumeAt = useRef<number | null>(null);
   const base = clip && !detached && !repairing ? mediaUrl("clip", clip.id, clip.size) : "";
   const src = base && reloads ? `${base}&r=${reloads}` : base;
+
+  const trackKey = (clip?.tracks ?? []).join("\0");
+  const trackCount = clip?.tracks?.length ?? 0;
+  useEffect(() => {
+    setMix(Array.from({ length: trackCount }, (_, i) => ({ index: i, volume: 1, muted: false })));
+  }, [clip?.id, trackKey, trackCount]);
+
+  const handledReplace = useRef<string | null>(null);
+  useEffect(() => {
+    if (!lastJob?.replace || lastJob.status !== "done" || handledReplace.current === lastJob.id) return;
+    handledReplace.current = lastJob.id;
+    let alive = true;
+    useStore
+      .getState()
+      .refreshClips()
+      .catch(() => {})
+      .finally(() => {
+        if (!alive) return;
+        const fresh = useStore.getState().clips.find((x) => x.id === id);
+        setCuts([]);
+        if (fresh) {
+          setMix(Array.from({ length: fresh.tracks?.length ?? 0 }, (_, i) => ({ index: i, volume: 1, muted: false })));
+          if (fresh.duration > 0) {
+            setDuration(fresh.duration);
+            setInOut([0, fresh.duration]);
+          }
+        }
+        setSettledReplace(lastJob.id);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [lastJob?.id, lastJob?.replace, lastJob?.status, id]);
 
   useEffect(() => {
     if (clip && clip.duration && duration === 0) {
@@ -135,7 +171,7 @@ export function Viewer({ id }: { id: string }) {
       toast("info", "Mark the part to remove with Set start and Set end first");
       return;
     }
-    setCuts((c) => [...c, inOut].sort((a, b) => a[0] - b[0]));
+    setCuts((c) => mergeCuts([...c, inOut]));
     setInOut([0, duration]);
   }, [inOut, duration, toast]);
 
@@ -170,7 +206,8 @@ export function Viewer({ id }: { id: string }) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement).closest("input, textarea, [role=slider]")) return;
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      if ((e.target as HTMLElement | null)?.closest("input, textarea, select, [role=slider], [role=dialog], [role=menu], [role=listbox], [role=radiogroup], [data-radix-popper-content-wrapper]")) return;
       const step = 1 / fps;
       switch (e.key) {
         case " ":
@@ -180,10 +217,14 @@ export function Viewer({ id }: { id: string }) {
           break;
         case "ArrowLeft":
         case "j":
+        case "J":
+          e.preventDefault();
           seek(Math.max(0, time - (e.shiftKey ? 5 : 1)));
           break;
         case "ArrowRight":
         case "l":
+        case "L":
+          e.preventDefault();
           seek(Math.min(duration, time + (e.shiftKey ? 5 : 1)));
           break;
         case ",":
@@ -207,7 +248,7 @@ export function Viewer({ id }: { id: string }) {
           cutOut();
           break;
         case "Escape":
-          if (!editing) go({ name: "library" });
+          if (!editing && !document.querySelector("[role=dialog], [role=menu], [data-radix-popper-content-wrapper]")) go({ name: "library" });
           break;
       }
     };
@@ -226,20 +267,19 @@ export function Viewer({ id }: { id: string }) {
 
   const volumesChanged = mix.some((m) => !m.muted && Math.abs(m.volume - 1) > 0.01);
   const mixed = draft.mixAudio && mix.filter((m) => !m.muted).length > 1;
-  const encode = needsEncode(draft, mixed, volumesChanged, cuts.some((c) => c[1] > inOut[0] && c[0] < inOut[1]));
-  const removed = cuts.reduce((a, c) => a + Math.max(0, Math.min(c[1], inOut[1]) - Math.max(c[0], inOut[0])), 0);
-  const kept = Math.max(0, inOut[1] - inOut[0] - removed);
+  const segs = useMemo(() => keepSegments(inOut, cuts), [inOut, cuts]);
+  const encode = needsEncode(draft, mixed, volumesChanged, segs.length > 1);
+  const kept = segs.reduce((a, [s, e]) => a + (e - s), 0);
   const previewJob = previewId ? jobs.find((j) => j.id === previewId) : undefined;
 
   const submit = async (preview: boolean) => {
-    if (!clip) return;
+    if (!clip || segs.length === 0) return;
     try {
-      const j = await api.exportClip({ ...draft, fast: !encode, clipId: clip.id, start: inOut[0], end: inOut[1], tracks: mix, preview, name: "", cuts, replaceOriginal: draft.replaceOriginal && !preview });
+      const activeCuts = cuts.filter(([a, b]) => b > inOut[0] && a < inOut[1]);
+      const replace = draft.replaceOriginal && draft.format === "mp4" && !preview;
+      const j = await api.exportClip({ ...draft, fast: !encode, clipId: clip.id, start: inOut[0], end: inOut[1], tracks: mix, preview, name: "", cuts: activeCuts, replaceOriginal: replace });
       if (preview) setPreviewId(j.id);
-      else {
-        setLastExport(j.id);
-        if (draft.replaceOriginal) setCuts([]);
-      }
+      else setLastExport(j.id);
     } catch (e) {
       toast("error", String(e));
     }
@@ -536,7 +576,7 @@ export function Viewer({ id }: { id: string }) {
             setDraft={setDraft}
             length={kept}
             encode={encode}
-            busy={lastJob?.status === "running" || lastJob?.status === "queued"}
+            busy={lastJob?.status === "running" || lastJob?.status === "queued" || replacePending}
             previewBusy={previewJob?.status === "running" || previewJob?.status === "queued"}
             onExport={() => submit(false)}
             onPreview={() => submit(true)}

@@ -36,9 +36,9 @@ function Field({ label, hint, children }: { label: string; hint?: ReactNode; chi
   );
 }
 
-// keep in sync with canCopy in jobs.go
-export function needsEncode(d: Draft, mixed: boolean, volumesChanged: boolean, cuts: boolean) {
-  return cuts || d.format !== "mp4" || d.targetMB > 0 || d.height > 0 || d.fps > 0 || d.speed !== 1 || d.vertical || d.motionBlur !== "off" || mixed || volumesChanged;
+// keep in sync with canCopy in jobs.go (multiCut = keepSegments > 1)
+export function needsEncode(d: Draft, mixed: boolean, volumesChanged: boolean, multiCut: boolean) {
+  return multiCut || d.format !== "mp4" || d.targetMB > 0 || d.height > 0 || d.fps > 0 || d.speed !== 1 || d.vertical || d.motionBlur !== "off" || mixed || volumesChanged;
 }
 
 export function ExportPanel({
@@ -64,6 +64,7 @@ export function ExportPanel({
 }) {
   const set = (p: Partial<Draft>) => setDraft({ ...draft, ...p });
   const tracks = clip.tracks?.length ?? 0;
+  const empty = length <= 0;
   const outLen = length / draft.speed;
 
   let estimate = "";
@@ -160,7 +161,7 @@ export function ExportPanel({
             ]}
           />
           {draft.motionBlur !== "off" && (
-            <Button size="sm" variant="default" className="mt-2 w-full justify-center" disabled={previewBusy} onClick={onPreview}>
+            <Button size="sm" variant="default" className="mt-2 w-full justify-center" disabled={previewBusy || empty} onClick={onPreview}>
               {previewBusy ? <CircleNotch size={13} className="animate-spin" /> : <Play size={13} weight="fill" />}
               {previewBusy ? "Rendering preview" : "Preview 3 seconds"}
             </Button>
@@ -203,14 +204,14 @@ export function ExportPanel({
 
       <div className="border-t border-line-soft p-4">
         <div className="mb-3 flex justify-between text-xs">
-          <span className="text-muted">{encode ? "Takes a moment to process" : "Instant, original quality"}</span>
-          <span className="text-fg">{estimate}</span>
+          <span className="text-muted">{empty ? "Nothing left after the cuts" : encode ? "Takes a moment to process" : "Instant, original quality"}</span>
+          <span className="text-fg">{empty ? "" : estimate}</span>
         </div>
-        <Button variant="primary" className={cn("w-full justify-center")} disabled={busy} onClick={onExport}>
+        <Button variant="primary" className={cn("w-full justify-center")} disabled={busy || empty} onClick={onExport}>
           {encode ? <Export size={16} /> : <Scissors size={16} />}
           {draft.replaceOriginal && draft.format === "mp4" ? (encode ? "Export and replace" : "Trim original") : encode ? "Export clip" : "Save trimmed copy"}
         </Button>
-        {!encode && <p className="mt-2 text-center text-2xs text-faint">Cuts land within about a second</p>}
+        {!encode && !empty && <p className="mt-2 text-center text-2xs text-faint">Cuts land within about a second</p>}
       </div>
     </div>
   );

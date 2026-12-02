@@ -326,6 +326,7 @@ func (c *Core) start() {
 func (c *Core) shutdown() {
 	c.cancel()
 	c.rec.Stop()
+	c.jobs.CleanPreviews()
 	time.Sleep(200 * time.Millisecond)
 }
 
